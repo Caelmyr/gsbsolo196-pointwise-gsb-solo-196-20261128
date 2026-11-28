@@ -1,0 +1,15 @@
+name: seamfolio-199
+services:
+  workbench:
+    build: .
+    image: seamfolio-inspection:199
+    init: true
+    network_mode: bridge
+    ports:
+      - "127.0.0.1:${SEAMFOLIO_PORT:-8287}:8080"
+    environment:
+      SEAMFOLIO_DATA: /data
+    volumes:
+      - survey-evidence:/data
+volumes:
+  survey-evidence:
