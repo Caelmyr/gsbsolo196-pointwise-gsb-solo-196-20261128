@@ -17,6 +17,7 @@ const labels = {
   footprint_px:"Search footprint (px)", minimum_pixels:"Minimum pixels", reference_area_mm2:"Known area (mm²)",
   magenta_floor:"Copper tone colour cue", cyan_floor:"Cyan contrast", threshold_margin:"Cue ambiguity",
   minimum_clearance_mm:"Minimum image margin (mm)", maximum_blue_trace_cue:"Maximum blue trace cue",
+  calibration_mode:"Calibration plan",
 };
 const palettes = {
   relief:"linear-gradient(90deg,#1a2632,#315856,#769071,#d2bd83,#fcf0ca)",
@@ -262,9 +263,10 @@ async function listSpots() {
 }
 function configureField(key, initial) {
   const label = make("label", itemLabel(key), "field");
-  const options = {descriptor:["blue_trace","copper_tone","shade"], model:["translation","rigid","affine"], palette:Object.keys(palettes)};
+  const options = {descriptor:["blue_trace","copper_tone","shade"], model:["translation","rigid","affine"], palette:Object.keys(palettes),
+    calibration_mode:[["flat","Flat seam — minimize the largest seam difference"],["signoff","Signed B preserved — panel B stays at its signed gray"]]};
   const entry = options[key] ? make("select") : make("input");
-  if (options[key]) entry.append(...options[key].map(value => option(value,value)));
+  if (options[key]) entry.append(...options[key].map(value => option(value[0] ?? value, Array.isArray(value) ? value[1] : value)));
   if (typeof initial === "number") {
     entry.type = "number";
     entry.step = "any";
@@ -352,7 +354,14 @@ function configureControlPatches(example) {
 
 const savedInput = {
   "mounted-receipt": {source:"seam-ledger", parameter:"seam_finding", label:"Saved seam finding",
-    readout:guide => guide.worksheet_label + " · " + Object.values(guide.original_seam_ticks).filter(x => x !== null).length + " measured seams"},
+    readout:guide => {
+      const plan = guide.calibration_plan;
+      const measured = Object.values(guide.original_seam_ticks).filter(x => x !== null).length;
+      if (!plan) return guide.worksheet_label + " · " + measured + " measured seams · no plan";
+      const c = plan.panel_corrections;
+      return guide.worksheet_label + " · " + plan.mode_title + " · A " + c.A + " / B " + c.B + " / C " + c.C
+        + " · max seam " + plan.largest_calibrated_seam_ticks;
+    }},
   "paper-repeat": {source:"paper-ledger", parameter:"paper_finding", label:"Saved panel stock",
     readout:guide => guide.bounds_xyxy.join(", ")},
 };
@@ -459,10 +468,66 @@ function profileChart(item) {
   draw.stroke();
   return canvas;
 }
+function calibrationBlock(plan) {
+  if (!plan) return null;
+  const block = make("div", undefined, "decision-block");
+  const c = plan.panel_corrections;
+  block.append(
+    make("h4", plan.mode_title + " calibration plan"),
+    make("p", "Panel corrections (gray ticks): A " + c.A + " · B " + c.B + " · C " + c.C
+      + " · largest corrected seam " + plan.largest_calibrated_seam_ticks),
+  );
+  const table = make("table");
+  const head = make("tr");
+  head.append(...["Seam","Original signed","Corrected signed","Corrected absolute","Measured"].map(name => make("th",name)));
+  table.append(head);
+  for (const row of plan.calibrated_seams) {
+    const tr = make("tr");
+    tr.append(...[row.seam,row.original_signed_ticks,row.corrected_signed_ticks,row.corrected_absolute_ticks,row.measured ? "yes" : "missing"]
+      .map(value => make("td",valueLabel(value))));
+    table.append(tr);
+  }
+  block.append(table);
+  return block;
+}
+function mountBlock(assessment) {
+  if (!assessment) return null;
+  const block = make("div", undefined, "decision-block mount-" + assessment.status);
+  const t = assessment.selected_trims;
+  block.append(
+    make("h4", "Mount adjustment decision · " + assessment.status),
+    make("p", assessment.reason),
+    make("p", "Selected shared trim (gray ticks): A " + t.A + " · B " + t.B + " · C " + t.C
+      + " · saved maximum seam " + assessment.saved_maximum_seam_ticks
+      + " · feasible trims " + assessment.feasible_trim_count + " of " + assessment.candidate_count),
+  );
+  const table = make("table");
+  const head = make("tr");
+  head.append(...["Seam","Mounted signed","Trimmed signed","Trimmed absolute","Observed","Within saved limit"].map(name => make("th",name)));
+  table.append(head);
+  for (const row of assessment.mounted_seams) {
+    const tr = make("tr");
+    tr.append(...[row.seam,row.mounted_signed_ticks,row.trimmed_signed_ticks,row.trimmed_absolute_ticks,
+      row.observed ? "yes" : "missing", row.observed ? (row.within_saved_limit ? "yes" : "no") : "—"]
+      .map(value => make("td",valueLabel(value))));
+    table.append(tr);
+  }
+  block.append(table);
+  const s = assessment.b_signoff;
+  if (s.required) {
+    block.append(make("p", "Panel B sign-off: mounted " + valueLabel(s.mounted_signoff_tick)
+      + " vs signed " + valueLabel(s.original_signoff_tick) + " · " + (s.reason || (s.preserved ? "preserved" : "not preserved"))));
+  }
+  return block;
+}
 function reportData(target, report) {
   const result = [];
   if (report.legend) result.push(make("p",report.legend));
-  if (report.decision?.reason) result.push(make("p",report.decision.reason));
+  if (report.decision?.reason) result.push(make("p",report.decision.reason, "decision-reason " + (report.decision.usable ? "decision-ok" : "decision-bad")));
+  const plan = calibrationBlock(report.calibration_plan);
+  if (plan) result.push(plan);
+  const mount = mountBlock(report.mount_assessment);
+  if (mount) result.push(mount);
   if (report.profile) {
     const profile = profileChart(report.profile);
     if (profile) result.push(profile);

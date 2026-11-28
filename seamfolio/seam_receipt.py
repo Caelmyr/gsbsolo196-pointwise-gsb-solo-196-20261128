@@ -5,15 +5,23 @@ import numpy as np
 from .colour import luminance_from_frame
 from .cover import share
 from .spatial import image_points, rectangle
-from .values import InputError, integer, mapping, sequence, text_value
+from .values import InputError, integer, mapping, member, sequence, text_value
 
 
 SEAMS = ("A_to_B", "B_to_C", "C_to_A")
+PANELS = ("A", "B", "C")
+CALIBRATION_MODES = ("flat", "signoff")
+CALIBRATION_LIMIT = 4
+TRIM_LIMIT = 1
 SITE_LABELS = {
     "A_to_B": ("Panel A at A–B", "Panel B at A–B"),
     "B_to_C": ("Panel B at B–C", "Panel C at B–C"),
     "C_to_A": ("Panel C at C–A", "Panel A at C–A"),
 }
+MODE_TITLES = {"flat": "Flat seam", "signoff": "Signed B preserved"}
+# Each seam joins (from_panel, to_panel); a panel calibration shifts the to side
+# relative to the from side, so corrected = original + c_to - c_from.
+SEAM_PANELS = {"A_to_B": ("A", "B"), "B_to_C": ("B", "C"), "C_to_A": ("C", "A")}
 
 
 def box_for(frame, options):
@@ -157,6 +165,145 @@ def report_parts(scope, measured, rows, signoff):
     }
 
 
+def seam_after_correction(seam, original, corrections):
+    """Signed seam ticks after shifting each panel by its shared gray correction."""
+    if original is None:
+        return None
+    from_panel, to_panel = SEAM_PANELS[seam]
+    return int(original) + int(corrections[to_panel]) - int(corrections[from_panel])
+
+
+def plan_calibration(original_ticks, mode):
+    """Pick deterministic whole-tick panel corrections minimizing the largest seam.
+
+    Panel A is fixed at zero. The signoff mode additionally forces panel B to
+    zero so its signed gray level is preserved exactly.
+    """
+    mode = member(mode, CALIBRATION_MODES, "Calibration mode")
+    b_values = (0,) if mode == "signoff" else range(-CALIBRATION_LIMIT, CALIBRATION_LIMIT + 1)
+    candidates = []
+    for correction_b in b_values:
+        for correction_c in range(-CALIBRATION_LIMIT, CALIBRATION_LIMIT + 1):
+            corrections = {"A": 0, "B": int(correction_b), "C": int(correction_c)}
+            corrected = {
+                seam: seam_after_correction(seam, original_ticks.get(seam), corrections)
+                for seam in SEAMS
+            }
+            measured = [value for value in corrected.values() if value is not None]
+            if not measured:
+                continue
+            largest = max(abs(value) for value in measured)
+            # Deterministic tie-break: smallest maximum, then the smallest total
+            # panel correction (the most conservative plan), then signed order.
+            ranking = (largest, abs(correction_b) + abs(correction_c),
+                       sum(abs(value) for value in measured), correction_b, correction_c)
+            candidates.append((ranking, corrections, corrected))
+    if not candidates:
+        raise InputError("At least one seam needs original gray readings before a calibration can be planned.")
+    ranking, corrections, corrected = min(candidates, key=lambda item: item[0])
+    details = [{
+        "seam": seam, "original_signed_ticks": original_ticks.get(seam),
+        "corrected_signed_ticks": corrected[seam],
+        "corrected_absolute_ticks": None if corrected[seam] is None else abs(corrected[seam]),
+        "measured": corrected[seam] is not None,
+    } for seam in SEAMS]
+    return {
+        "mode": mode, "mode_title": MODE_TITLES[mode], "panel_corrections": corrections,
+        "correction_limits": {"min": -CALIBRATION_LIMIT, "max": CALIBRATION_LIMIT},
+        "calibrated_seams": details, "largest_calibrated_seam_ticks": ranking[0],
+        "measured_seams": sum(item["measured"] for item in details),
+    }
+
+
+def _trim_domain(plan):
+    """Allowed shared trim values per panel for a mounted photo of this plan."""
+    domain = {"A": (0,)}
+    for panel in ("B", "C"):
+        if plan["mode"] == "signoff" and panel == "B":
+            domain[panel] = (0,)
+        else:
+            domain[panel] = tuple(range(-TRIM_LIMIT, TRIM_LIMIT + 1))
+    return domain
+
+
+def evaluate_mount(plan, mounted_ticks, signoff_tick, original_signoff_tick):
+    """Check whether one shared per-panel trim keeps every measured seam in limit.
+
+    The mounted photo is the already-mounted state before field adjustment.
+    Panel A cannot move; every other panel moves at most one tick; the signed
+    plan also freezes panel B. Missing original readings only exclude the trim
+    combinations they actually disprove.
+    """
+    if not isinstance(plan, dict) or "panel_corrections" not in plan:
+        raise InputError("Choose a saved seam finding that carries a calibration plan.")
+    domain = _trim_domain(plan)
+    limit = integer(plan.get("largest_calibrated_seam_ticks"), "Saved maximum seam difference", 0, 64)
+    rejected, pending, feasible = [], [], []
+    for trim_b in domain["B"]:
+        for trim_c in domain["C"]:
+            trims = {"A": 0, "B": int(trim_b), "C": int(trim_c)}
+            seam_rows, disproved, unobserved = [], False, False
+            for seam in SEAMS:
+                residual = seam_after_correction(seam, mounted_ticks.get(seam), trims)
+                observed = residual is not None
+                within = observed and abs(residual) <= limit
+                disproved |= observed and not within
+                unobserved |= not observed
+                seam_rows.append({
+                    "seam": seam, "mounted_signed_ticks": mounted_ticks.get(seam),
+                    "panel_trim_ticks": {panel: trims[panel] for panel in PANELS},
+                    "trimmed_signed_ticks": residual,
+                    "trimmed_absolute_ticks": None if residual is None else abs(residual),
+                    "observed": observed, "within_saved_limit": within,
+                })
+            entry = {"trims": trims, "seams": seam_rows}
+            (rejected if disproved else pending if unobserved else feasible).append(entry)
+
+    if feasible:
+        status, reason = "verified", "A shared trim keeps every measured seam at or below the saved maximum seam difference."
+        chosen = min(feasible, key=lambda item: (
+            sum(row["trimmed_absolute_ticks"] for row in item["seams"]),
+            abs(item["trims"]["B"]) + abs(item["trims"]["C"]), item["trims"]["B"], item["trims"]["C"]))
+    elif pending:
+        status, reason = "pending", "The available original readings do not exclude every allowed trim; more mount photo evidence is required."
+        chosen = min(pending, key=lambda item: (
+            abs(item["trims"]["B"]) + abs(item["trims"]["C"]), item["trims"]["B"], item["trims"]["C"]))
+    else:
+        status, reason = "rejected", "Every allowed shared trim leaves a measured seam beyond the saved maximum seam difference."
+        chosen = min(rejected, key=lambda item: (
+            max(row["trimmed_absolute_ticks"] for row in item["seams"] if row["observed"]),
+            abs(item["trims"]["B"]) + abs(item["trims"]["C"]), item["trims"]["B"], item["trims"]["C"]))
+
+    # The signed-B check uses the independent mounted photo's own sign-off site.
+    signoff = {
+        "required": plan["mode"] == "signoff", "mounted_signoff_tick": signoff_tick,
+        "original_signoff_tick": original_signoff_tick,
+        "observed": signoff_tick is not None, "preserved": None,
+    }
+    if plan["mode"] == "signoff":
+        if signoff_tick is None:
+            signoff.update(preserved=False,
+                           reason="The panel B sign-off swatch is unobserved on this mounted photo.")
+            if status != "rejected":
+                status, reason = "pending", signoff["reason"]
+        else:
+            preserved = signoff_tick == original_signoff_tick
+            signoff.update(preserved=bool(preserved), reason=(
+                "The mounted panel B sign-off still matches its signed gray tick." if preserved
+                else "The mounted panel B sign-off no longer matches its signed gray tick."))
+            if not preserved and status != "rejected":
+                status, reason = "rejected", signoff["reason"]
+
+    return {
+        "status": status, "reason": reason, "saved_maximum_seam_ticks": limit,
+        "trim_limits": {"min": -TRIM_LIMIT, "max": TRIM_LIMIT},
+        "allowed_trims": {panel: list(domain[panel]) for panel in PANELS},
+        "candidate_count": len(feasible) + len(pending) + len(rejected),
+        "feasible_trim_count": len(feasible), "excluded_trim_count": len(rejected),
+        "selected_trims": chosen["trims"], "mounted_seams": chosen["seams"], "b_signoff": signoff,
+    }
+
+
 def measurement_planes(measured, light, scope, rows, signoff):
     selection = np.zeros(scope.shape, dtype=bool)
     readings = [row[side] for row in rows for side in ("from_swatch", "to_swatch")] + [signoff]
@@ -178,18 +325,38 @@ def seam_ledger(frame, options):
     scale = calibration(options)
     rows, signed_swatch = seam_readings(frame, light, sites, signoff, scale)
     label = text_value(options.get("worksheet_label", "Mosaic reference"), "Mount note", 60)
+    mode = member(options.get("calibration_mode", "flat"), CALIBRATION_MODES, "Calibration mode")
+    original_ticks = {row["seam"]: row["signed_gray_ticks"] for row in rows}
+    statistics = report_parts(scope, measured, rows, signed_swatch)
+    plan = None
+    plan_error = None
+    if mode == "signoff" and signed_swatch["gray_tick"] is None:
+        plan_error = "The signed panel B swatch needs an original gray reading before the sign-off preserving plan can be used."
+    if not any(value is not None for value in original_ticks.values()):
+        plan_error = plan_error or "At least one seam needs original gray readings before a calibration can be planned."
+    if plan_error is None:
+        plan = plan_calibration(original_ticks, mode)
+        statistics.update({
+            "calibration_mode": plan["mode_title"],
+            "panel_a_correction": plan["panel_corrections"]["A"],
+            "panel_b_correction": plan["panel_corrections"]["B"],
+            "panel_c_correction": plan["panel_corrections"]["C"],
+            "planned_maximum_seam_ticks": plan["largest_calibrated_seam_ticks"],
+        })
+    else:
+        statistics.update(calibration_mode=MODE_TITLES[mode], planned_maximum_seam_ticks=None)
     guide = {
         "worksheet_label": label, "bounds_xyxy": bounds, "grid": list(frame.shape),
         "orientation": frame.metadata.orientation, "source_scale_mm": frame.metadata.mm_per_pixel,
         "seam_sites": sites, "signoff_site": signoff, **scale,
-        "original_seam_ticks": {row["seam"]: row["signed_gray_ticks"] for row in rows},
-        "original_signoff_tick": signed_swatch["gray_tick"],
+        "original_seam_ticks": original_ticks, "original_signoff_tick": signed_swatch["gray_tick"],
+        "calibration_mode": mode, "calibration_plan": plan, "plan_error": plan_error,
     }
     return {
         "title": "Mosaic seam ledger", "annotation": outline, "guidance": guide,
         "native_seam_readings": rows, "signoff_swatch": signed_swatch,
-        "statistics": report_parts(scope, measured, rows, signed_swatch),
-        "legend": "Measures both original swatches of each seam and preserves the separately signed panel swatch.",
+        "calibration_plan": plan, "plan_error": plan_error, "statistics": statistics,
+        "legend": "Measures both original swatches of each seam, keeps the signed panel B swatch and plans the shared panel gray corrections.",
     }, measurement_planes(measured, light, scope, rows, signed_swatch)
 
 
@@ -205,12 +372,30 @@ def mounted_receipt(frame, options):
     config = guide or options
     sites, signoff = checked_sites(frame, bounds, config.get("seam_sites"), config.get("signoff_site"))
     rows, signed_swatch = seam_readings(frame, light, sites, signoff, calibration(config))
+    statistics = report_parts(scope, measured, rows, signed_swatch)
+    mounted_ticks = {row["seam"]: row["signed_gray_ticks"] for row in rows}
+    assessment = None
+    decision = None
+    plan = (guide or {}).get("calibration_plan")
+    if plan is not None:
+        assessment = evaluate_mount(plan, mounted_ticks, signed_swatch["gray_tick"],
+                                    guide.get("original_signoff_tick"))
+        statistics.update(
+            calibration_mode=plan["mode_title"],
+            saved_maximum_seam_ticks=assessment["saved_maximum_seam_ticks"],
+            feasible_shared_trims=assessment["feasible_trim_count"],
+            mount_decision=assessment["status"])
+        decision = {"usable": assessment["status"] == "verified",
+                    "status": assessment["status"], "reason": assessment["reason"]}
+    elif guide:
+        decision = {"usable": False, "status": "rejected",
+                    "reason": guide.get("plan_error") or "The saved seam finding carries no calibration plan for this mounted photo."}
     return {
         "title": "Mounted seam receipt", "annotation": outline,
         "native_seam_readings": rows, "signoff_swatch": signed_swatch,
         "original_reference_ticks": (guide or {}).get("original_seam_ticks"),
-        "statistics": report_parts(scope, measured, rows, signed_swatch),
-        "legend": "Reopens the saved mosaic geometry and measures the seam swatches on this separate mount photo.",
+        "mount_assessment": assessment, "decision": decision, "statistics": statistics,
+        "legend": "Reopens the saved mosaic geometry and checks shared one-tick trims against the saved maximum seam difference on this separate mount photo.",
     }, measurement_planes(measured, light, scope, rows, signed_swatch)
 
 

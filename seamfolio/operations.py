@@ -32,7 +32,7 @@ class Operation:
 
 TOOLS = OrderedDict([
     ("seam-ledger", Operation("Mosaic seam ledger", "Mosaic seams", 1, 1, "line", seam_receipt.seam_ledger,
-                              {"worksheet_label":"Mosaic reference","gray_zero":128,"gray_step":8}, "selection", "gray ticks")),
+                              {"worksheet_label":"Mosaic reference","gray_zero":128,"gray_step":8,"calibration_mode":"flat"}, "selection", "gray ticks")),
     ("mounted-receipt", Operation("Mounted seam receipt", "Mosaic seams", 1, 1, "none", seam_receipt.mounted_receipt,
                                     {}, "selection", "gray ticks")),
     ("gray-row", Operation("Native gray sample row", "Mosaic seams", 1, 1, "line", seam_receipt.native_gray_row,

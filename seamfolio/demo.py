@@ -33,7 +33,7 @@ def mock_panel(index):
     for col, color in ((76, [53, 101, 152]), (388, [163, 91, 61]), (411, [101, 140, 114])):
         pattern[(abs(x - col) < 8) & (y >= 51) & (y <= 61)] = color
 
-    deltas = ((3, 1, -2), (2, -2, 2), (2, 2, -2), (0, 0, 0))[index]
+    deltas = ((3, 1, -2), (2, -2, 2), (2, 2, -2), (0, 0, 0), (1, -3, 1))[index]
     sites, signoff = default_sites(BOUNDS)
     for delta, swatches in zip(deltas, sites.values()):
         for tick, (cx, cy) in zip((2, 2 + delta), swatches):
@@ -51,17 +51,25 @@ def mock_panel(index):
 def survey_frames():
     when = datetime(2026, 11, 28, 9, 0, tzinfo=timezone.utc)
     labels = ("M-24 · Original seam swatches", "M-24 · Mounted reference photo",
-              "M-24 · Alternate mount photo", "M-24 · Panel stock reference")
+              "M-24 · Alternate mount photo", "M-24 · Panel stock reference",
+              "M-24 · Mount photo with missing swatches")
     frames = []
     for index, name in enumerate(labels):
         native = np.ones((HEIGHT, WIDTH), dtype=bool)
         if index in (1, 2):
             native[225:230, 58 + index * 12:70 + index * 12] = False
+        if index == 4:
+            # Independent detector gaps cover the C swatch at the B–C seam and
+            # the separately signed panel B swatch, leaving two seams readable.
+            sites, signed_site = default_sites(BOUNDS)
+            for cx, cy in (sites["B_to_C"][1], signed_site):
+                top, left = max(0, cy - 5), max(0, cx - 5)
+                native[top:min(HEIGHT, cy + 6), left:min(WIDTH, cx + 6)] = False
         scene = Scene.read({
             "name": name, "captured_at": (when + timedelta(minutes=index * 5)).isoformat(),
             "orientation": "upright", "light_mode": "reflected",
             "instrument": "M-24 reference swatch reader",
-            "specimen_kind": "seam-reference" if index == 0 else "mounted-receipt" if index < 3 else "panel-stock",
+            "specimen_kind": "seam-reference" if index == 0 else "mounted-receipt" if index != 3 else "panel-stock",
             "specimen_part": "panel-field", "mm_per_pixel": .1,
             "notes": "Procedural mosaic swatches with independently marked valid detector support.",
         }, synthetic=True)

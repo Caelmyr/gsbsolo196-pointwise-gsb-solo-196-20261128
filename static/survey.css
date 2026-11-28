@@ -124,3 +124,13 @@ dialog label{display:block;margin:9px 0}
 #control-patches{margin:9px 0;display:grid;gap:7px}
 .control-patch-fields{display:grid;gap:5px;grid-template-columns:1fr;min-width:0}
 .control-patch-fields > :is(button,select,input){width:100%}
+.decision-block{margin:11px 0;padding:11px;border:1px solid var(--line);border-left-width:4px;border-radius:4px;background:var(--paper)}
+.decision-block h4{margin-bottom:6px}
+.decision-block table{border-collapse:collapse;width:100%;font-size:11px;margin-top:7px}
+.decision-block :is(th,td){padding:5px;text-align:left;border-top:1px solid var(--line);white-space:nowrap}
+.decision-block.mount-verified{border-left-color:#467a44}
+.decision-block.mount-pending{border-left-color:#b0832f}
+.decision-block.mount-rejected{border-left-color:#a74432}
+.decision-reason{font-weight:650}
+.decision-ok{color:#3f6b3d}
+.decision-bad{color:#a74432}
