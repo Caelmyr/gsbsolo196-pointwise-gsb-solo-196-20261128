@@ -12,6 +12,8 @@ const labels = {
   mass_code_zero:"Mass indicator zero", mass_code_step:"Mass code per gram", clip_mass:"Clip weight in grams", green_gap:"Live mark channel margin", plate_light_floor:"Plate light floor", plate_change_limit:"Plate light change", dark_floor:"Dark plate mark limit", band_px:"Plate band depth",
   gap_ceiling:"Dark gap light threshold",
   cell_px:"Section cell size (px)", rim_px:"Optical border width (px)", minimum_light:"Minimum original light",
+  dark_floor:"Original black-cell light ceiling", paper_light_floor:"Original white-cell light floor",
+  cell_min_support:"Minimum measured cell support",
   descriptor:"Image cue", radius:"Sampling radius (px)", gain_limit:"Maximum channel gain",
   max_conflict:"Maximum luminance difference", delta_light:"Luminance change limit",
   footprint_px:"Search footprint (px)", minimum_pixels:"Minimum pixels", reference_area_mm2:"Known area (mm²)",
@@ -290,6 +292,8 @@ function updateFields() {
     "gray-row":"Mark both ends of an original gray sample row.",
     "paper-ledger":"Mark two corners of the original panel stock patch.",
     "paper-repeat":"Choose a saved paper patch or mark another area.",
+    "paper-stencil":"Mark two window corners, then the two registration white dots (four points in that order).",
+    "paper-spray-check":"Choose the saved cuttable stencil; the spray photo is read on the same grid.",
   }[operation()] || instructions[tool.drawing];
   element("parameter-fields").replaceChildren(...Object.entries(tool.defaults).map(([field, value]) => configureField(field,value)));
   element("advanced").value = "";
@@ -304,6 +308,7 @@ function updateFields() {
     "gray-row":{points:[[116,161],[355,161]],row:161},
     "paper-ledger":{points:[[286,67],[398,97]]},
     "paper-repeat":{points:[[286,67],[398,97]]},
+    "paper-stencil":{points:[[42,36],[209,175]],markers:[[86,80],[100,94]],cell_px:14},
   };
   element("advanced").placeholder = JSON.stringify(examples[operation()] || {});
   configureControlPatches(state.current?.measurement.synthetic && examples[operation()]);
@@ -355,6 +360,8 @@ const savedInput = {
     readout:guide => guide.worksheet_label + " · " + Object.values(guide.original_seam_ticks).filter(x => x !== null).length + " measured seams"},
   "paper-repeat": {source:"paper-ledger", parameter:"paper_finding", label:"Saved panel stock",
     readout:guide => guide.bounds_xyxy.join(", ")},
+  "paper-spray-check": {source:"paper-stencil", parameter:"paper_finding", label:"Saved cuttable stencil",
+    readout:guide => guide.grid_rows + " × " + guide.grid_columns + " cells · " + guide.template_cells.length + " template cells"},
 };
 
 function updateSavedOriginalField() {
@@ -408,12 +415,18 @@ function inputForMeasurement(save) {
     Object.assign(params, advanced);
   }
   if (state.points.length) {
-    if (tool.drawing === "pair" && state.points.length !== 2) throw new Error("Mark two locations on the image.");
-    if (tool.drawing === "line" && state.points.length < 2) throw new Error("Mark at least two profile points.");
-    if (tool.drawing === "polygon" && state.points.length < 3) throw new Error("Mark at least three polygon vertices.");
-    if (tool.drawing === "pair") params.markers = state.points;
-    else if (tool.drawing === "point") [params.x,params.y] = state.points[0];
-    else if (tool.drawing !== "none") params.points = state.points;
+    if (operation() === "paper-stencil") {
+      if (state.points.length !== 4) throw new Error("Mark two window corners and then the two registration white dots.");
+      params.points = state.points.slice(0, 2);
+      params.markers = state.points.slice(2);
+    } else if (tool.drawing === "pair" && state.points.length !== 2) throw new Error("Mark two locations on the image.");
+    if (operation() !== "paper-stencil") {
+      if (tool.drawing === "line" && state.points.length < 2) throw new Error("Mark at least two profile points.");
+      if (tool.drawing === "polygon" && state.points.length < 3) throw new Error("Mark at least three polygon vertices.");
+      if (tool.drawing === "pair") params.markers = state.points;
+      else if (tool.drawing === "point") [params.x,params.y] = state.points[0];
+      else if (tool.drawing !== "none") params.points = state.points;
+    }
   }
   if (savedInput[operation()]) {
     const original = useSavedOriginal(params);

@@ -13,6 +13,14 @@ STATES = ("verified", "retake", "note")
 
 def eligibility(result, arrays):
     decision = result.report.get("decision")
+    if result.operation == "paper-spray-check":
+        usable = bool(isinstance(decision, dict) and decision.get("usable") is True)
+        return {
+            "eligible": usable,
+            "evidence_revision": result.fingerprint,
+            "reason": (decision.get("reason") if isinstance(decision, dict) else None)
+            or ("A spray plate can be verified only when one shared shift confirms the full plate."),
+        }
     if isinstance(decision, dict) and decision.get("usable") is False:
         return {
             "eligible": False,

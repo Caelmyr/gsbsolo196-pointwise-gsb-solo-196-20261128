@@ -11,8 +11,124 @@ from .seam_receipt import default_sites
 
 WIDTH, HEIGHT = 466, 288
 BOUNDS = [70, 53, 406, 224]
-TRAINING_SOURCE = "seamfolio-panel-m24-v1"
+TRAINING_SOURCE = "seamfolio-panel-m24-v2"
 TRAINING_LABEL = "M-24 · Photo panels and mounted seam observations"
+
+STENCIL_CELL = 14
+STENCIL_LEFT, STENCIL_TOP = 42, 36
+STENCIL_COLS, STENCIL_ROWS = 12, 10
+INK_TONE = np.array([28, 30, 31], dtype=float)
+PAPER_TONE = np.array([236, 233, 225], dtype=float)
+MID_TONE = np.array([126, 128, 127], dtype=float)
+# Rows read top to bottom. "#" prints ink and "." stays paper on the original
+# artwork; "?" is reserved for between-threshold, never-read renderings.
+STENCIL_GRID = [
+    "############",
+    "#..........#",
+    "#.######...#",
+    "#.#....#...#",
+    "#.#....#...#",
+    "#.######...#",
+    "######.#####",
+    "#.###..#.###",
+    "#.....#..###",
+    "##.##.##.###",
+]
+STENCIL_REGISTRATION = [(3, 3), (4, 4)]
+STENCIL_WINDOW = [
+    STENCIL_LEFT, STENCIL_TOP,
+    STENCIL_LEFT + STENCIL_COLS * STENCIL_CELL - 1,
+    STENCIL_TOP + STENCIL_ROWS * STENCIL_CELL - 1,
+]
+# Cell where the pending spray's support mask leaves a gap (the original
+# artwork itself has a complete measured footprint).
+STENCIL_UNREAD_CELL = (4, 9)
+
+
+def raster_stencil(spray_shift=0, spray=None, unread_gaps=()):
+    """Render the corner-mark stencil window on a panel-stock sized frame."""
+    panel = np.full((HEIGHT, WIDTH, 3), [150, 158, 155], dtype=float)
+    x0, y0 = STENCIL_LEFT, STENCIL_TOP
+    for row in range(STENCIL_ROWS):
+        for col in range(STENCIL_COLS):
+            source_col = col - spray_shift
+            if spray is not None:
+                # A registration shift slides the whole plate inside the same
+                # window, so every window cell still carries a sprayed read.
+                glyph = spray[row][source_col % STENCIL_COLS]
+            else:
+                glyph = STENCIL_GRID[row][col]
+            tone = INK_TONE if glyph == "#" else MID_TONE if glyph == "?" else PAPER_TONE
+            yy = slice(y0 + row * STENCIL_CELL, y0 + (row + 1) * STENCIL_CELL)
+            xx = slice(x0 + col * STENCIL_CELL, x0 + (col + 1) * STENCIL_CELL)
+            panel[yy, xx] = tone
+    support = np.ones((HEIGHT, WIDTH), dtype=bool)
+    for row, col in unread_gaps:
+        yy = slice(y0 + row * STENCIL_CELL, y0 + (row + 1) * STENCIL_CELL)
+        xx = slice(x0 + col * STENCIL_CELL, x0 + (col + 1) * STENCIL_CELL)
+        support[yy, xx] = False
+        panel[yy, xx] = MID_TONE
+    return np.rint(panel.clip(0, 255)).astype(np.uint8), support
+
+
+def template_grid(guidance):
+    """Adopted cut grid, expressed in the same glyph language as the artwork."""
+    rows = [["."] * STENCIL_COLS for _ in range(STENCIL_ROWS)]
+    for row, col, state in guidance["template_cells"]:
+        rows[row][col] = {"ink": "#", "paper": ".", "unread": "?"}[state]
+    return ["".join(line) for line in rows]
+
+
+def sprayed_grid(template, invert=None):
+    rows = [list(line) for line in template]
+    if invert is not None:
+        row, col = invert
+        rows[row][col] = "." if rows[row][col] == "#" else "#"
+    return ["".join(line) for line in rows]
+
+
+def stencil_frames():
+    from .stencil import plan_stencil
+
+    stamp = datetime(2026, 11, 28, 10, 0, tzinfo=timezone.utc)
+    scenes = (
+        ("M-24 · Corner-mark stencil original", "Original lightbox black and white artwork.", 0),
+        ("M-24 · Spray sample aligned in place", "Adopted stencil sprayed with zero horizontal registration shift.", 5),
+        ("M-24 · Spray sample shifted one cell left", "Same plate, registered one stencil cell to the left.", 10),
+        ("M-24 · Spray sample with an unread cell", "Same spray; one support gap leaves a pending read.", 15),
+        ("M-24 · Spray sample misregistered", "An inverted cell contradicts every accepted horizontal position.", 20),
+    )
+    original, original_support = raster_stencil()
+    scene_for_grid = Scene.read({
+        "name": "stencil grid plan", "captured_at": stamp.isoformat(),
+        "orientation": "upright", "light_mode": "reflected",
+        "instrument": "M-24 stencil bench camera", "specimen_kind": "panel-stock",
+        "specimen_part": "paper-patch", "mm_per_pixel": .1, "notes": "",
+    }, synthetic=True)
+    left, top, right, bottom = STENCIL_WINDOW
+    markers = [[left + col * STENCIL_CELL + 2, top + row * STENCIL_CELL + 2]
+               for row, col in STENCIL_REGISTRATION]
+    planned, _ = plan_stencil(
+        Frame(original, original_support, scene_for_grid),
+        {"points": [[left, top], [right, bottom]], "markers": markers, "cell_px": STENCIL_CELL},
+    )
+    adopted = template_grid(planned["guidance"])
+    aligned, aligned_support = raster_stencil(spray=adopted)
+    shifted, shifted_support = raster_stencil(spray_shift=-1, spray=adopted)
+    pending, pending_support = raster_stencil(spray=adopted, unread_gaps=(STENCIL_UNREAD_CELL,))
+    mismatch, mismatch_support = raster_stencil(spray=sprayed_grid(adopted, invert=(3, 6)))
+    rasters = ((original, original_support), (aligned, aligned_support), (shifted, shifted_support),
+               (pending, pending_support), (mismatch, mismatch_support))
+    frames = []
+    for index, ((rgb, support), (name, notes, minutes)) in enumerate(zip(rasters, scenes, strict=True)):
+        scene = Scene.read({
+            "name": name, "captured_at": (stamp + timedelta(minutes=minutes)).isoformat(),
+            "orientation": "upright", "light_mode": "reflected",
+            "instrument": "M-24 stencil bench camera", "specimen_kind": "panel-stock",
+            "specimen_part": "paper-patch", "mm_per_pixel": .1, "notes": notes,
+        }, synthetic=True)
+        frames.append(Frame(rgb, support, scene))
+    return frames
 
 
 def mock_panel(index):
@@ -66,4 +182,5 @@ def survey_frames():
             "notes": "Procedural mosaic swatches with independently marked valid detector support.",
         }, synthetic=True)
         frames.append(Frame(mock_panel(index), native, scene))
+    frames.extend(stencil_frames())
     return frames
